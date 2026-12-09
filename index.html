@@ -368,6 +368,36 @@ tbody tr[data-rc]:hover td{filter:brightness(.95)}
             <div class="field"><label class="label">Description — first file</label><select id="desc-col-before"></select></div>
             <div class="field"><label class="label">Description — second file (fallback)</label><select id="desc-col-after"></select></div>
           </div>
+          <div class="grid-2" style="margin-bottom:18px">
+            <div class="field">
+              <label class="label">Extra columns — first file <span class="counter" id="extra-count-before">0 selected</span><span class="hint">Shown in the table and the Excel export</span></label>
+              <div class="picker">
+                <div class="picker-tools">
+                  <button class="chip" onclick="checkAll('extra-cols-before',true)">Select all</button>
+                  <button class="chip" onclick="checkAll('extra-cols-before',false)">Clear</button>
+                </div>
+                <div class="checklist" id="extra-cols-before"></div>
+              </div>
+            </div>
+            <div class="field">
+              <label class="label">Extra columns — second file <span class="counter" id="extra-count-after">0 selected</span><span class="hint">Shown in the table and the Excel export</span></label>
+              <div class="picker">
+                <div class="picker-tools">
+                  <button class="chip" onclick="checkAll('extra-cols-after',true)">Select all</button>
+                  <button class="chip" onclick="checkAll('extra-cols-after',false)">Clear</button>
+                </div>
+                <div class="checklist" id="extra-cols-after"></div>
+              </div>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:20px">
+            <div class="field"><label class="label">When a code has different values in an extra column<span class="hint">Average works on numeric columns — text columns fall back to all values</span></label>
+              <select id="extra-mode">
+                <option value="first">First non-empty value</option>
+                <option value="all" selected>All distinct values (comma separated)</option>
+                <option value="avg">Average</option>
+              </select></div>
+          </div>
           <div class="actions">
             <button class="btn btn-primary" onclick="processCompare()">⚙️ Process data</button>
             <button class="btn btn-ghost" onclick="resetCompare()">Reset</button>
@@ -405,7 +435,7 @@ tbody tr[data-rc]:hover td{filter:brightness(.95)}
             </div>
             <div class="tablewrap">
               <table>
-                <thead><tr>
+                <thead><tr id="cmp-thead">
                   <th>Code</th><th>Description</th><th class="num">Qty before</th><th class="num">Qty after</th><th class="num">Difference</th><th class="num">Change %</th>
                 </tr></thead>
                 <tbody id="cmp-tbody"></tbody>
@@ -730,8 +760,36 @@ function toggleSidebar(){
 
 function setDot(view,on){ document.getElementById('dot-'+view).classList.toggle('on', !!on); }
 
+/* Dates: Excel date cells are converted to Date objects whose UTC fields hold the
+   exact wall-clock value (no timezone shift). Always read them with getUTC*.  */
+const DAY_MS=86400000;
+function serialToDate(v,date1904){
+  if(date1904) v+=1462;
+  return new Date(Math.round((v-25569)*DAY_MS/1000)*1000);
+}
+function isTimeOnly(d){ return d.getTime()<Date.UTC(1900,0,1); }
+function hasTime(d){ return d.getUTCHours()||d.getUTCMinutes()||d.getUTCSeconds(); }
+function fmtDate(d){
+  const p=n=>String(n).padStart(2,'0');
+  const t=p(d.getUTCHours())+':'+p(d.getUTCMinutes())+(d.getUTCSeconds()?':'+p(d.getUTCSeconds()):'');
+  if(isTimeOnly(d)) return t;
+  const ds=d.getUTCFullYear()+'-'+p(d.getUTCMonth()+1)+'-'+p(d.getUTCDate());
+  return hasTime(d)?ds+' '+t:ds;
+}
+function dateNumFmt(d){
+  if(isTimeOnly(d)) return d.getUTCSeconds()?'hh:mm:ss':'hh:mm';
+  return hasTime(d)?'yyyy-mm-dd hh:mm':'yyyy-mm-dd';
+}
+/* text form of any cell value — used for display, search and grouping keys */
+function cellText(v){
+  if(v===null||v===undefined) return '';
+  if(v instanceof Date) return fmtDate(v);
+  return String(v);
+}
+function keyOf(v){ return cellText(v).trim(); }
+
 function esc(v){
-  return String(v===null||v===undefined?'':v)
+  return cellText(v)
     .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
@@ -756,7 +814,8 @@ function fmt(n,d){ d=d===undefined?2:d; return round(n,d).toLocaleString('en-US'
 function alertBox(id,msg,type){
   const el=document.getElementById(id);
   el.textContent=msg; el.className='alert show '+type;
-  if(type!=='warn') setTimeout(()=>el.classList.remove('show'),6000);
+  clearTimeout(el._hideTimer);
+  if(type!=='warn') el._hideTimer=setTimeout(()=>el.classList.remove('show'),6000);
 }
 
 function checkAll(id,state){
@@ -803,16 +862,44 @@ function dropZone(inputId,dropId,handler){
   input.addEventListener('change',handler);
 }
 
-function readWorkbook(file,cb,errId){
+function readWorkbook(file,cb,errId,onErr){
   const r=new FileReader();
+  const fail=msg=>{ alertBox(errId,'Error reading "'+file.name+'": '+msg,'error'); if(onErr) onErr(msg); };
   r.onload=e=>{
-    try{ cb(XLSX.read(new Uint8Array(e.target.result),{type:'array'})); }
-    catch(err){ alertBox(errId,'Error reading file: '+err.message,'error'); }
+    let wb;
+    try{
+      const isText=/\.(csv|tsv|txt)$/i.test(file.name);
+      // CSV: keep text exactly as written (SheetJS date guessing shifts by timezone);
+      // xlsx: keep number formats so date cells can be recognised.
+      wb=XLSX.read(new Uint8Array(e.target.result),isText?{type:'array',raw:true}:{type:'array',cellNF:true});
+      wb._isText=isText;
+    }catch(err){ return fail(err.message); }
+    try{ cb(wb); }catch(err){ fail(err.message); }
   };
+  r.onerror=()=>fail(r.error?r.error.message:'could not read file');
   r.readAsArrayBuffer(file);
 }
 
-function sheetRows(wb,name){ return XLSX.utils.sheet_to_json(wb.Sheets[name],{defval:''}); }
+/* convert cells once per sheet: Excel date serials → Date, CSV plain numbers → number */
+function normalizeSheet(wb,ws){
+  if(!ws||ws._normalized) return;
+  ws._normalized=true;
+  const d1904=!!(wb.Workbook&&wb.Workbook.WBProps&&wb.Workbook.WBProps.date1904);
+  Object.keys(ws).forEach(a=>{
+    if(a.charAt(0)==='!'||a.charAt(0)==='_') return;
+    const c=ws[a];
+    if(wb._isText){
+      if(c.t==='s'&&/^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(c.v)){ c.t='n'; c.v=Number(c.v); }
+    } else if(c.t==='n'&&c.z&&XLSX.SSF.is_date(c.z)){
+      c.t='d'; c.v=serialToDate(c.v,d1904);
+    }
+  });
+}
+
+function sheetRows(wb,name){
+  normalizeSheet(wb,wb.Sheets[name]);
+  return XLSX.utils.sheet_to_json(wb.Sheets[name],{defval:''});
+}
 
 function columnsOf(rows){
   const set=new Set();
@@ -921,6 +1008,7 @@ function addStyledSheet(wb,name,headers,rows,opts){
       cell.alignment={vertical:'middle',horizontal:(numeric.indexOf(c-1)!==-1||isInt)?'right':'left'};
       if(isInt) cell.numFmt='#,##0';
       else if(numeric.indexOf(c-1)!==-1) cell.numFmt=numFmt;
+      if(cell.value instanceof Date) cell.numFmt=dateNumFmt(cell.value);
       let painted=false;
       let key=null;
       if(opts.rowStyle) key=opts.rowStyle(r-2,rows[r-2]);
@@ -954,7 +1042,7 @@ function addStyledSheet(wb,name,headers,rows,opts){
   ws.autoFilter={from:{row:1,column:1},to:{row:1,column:headers.length}};
   ws.columns.forEach((col,i)=>{
     let max=String(headers[i]===undefined?'':headers[i]).length;
-    rows.forEach(r=>{ const v=r[i]; const len=(v===null||v===undefined)?0:String(v).length; if(len>max) max=len; });
+    rows.forEach(r=>{ const len=cellText(r[i]).length; if(len>max) max=len; });
     col.width=Math.min(46,Math.max(11,max+3));
   });
   return ws;
@@ -973,9 +1061,37 @@ async function saveWorkbook(wb,fileName){
    1) COMPARISON
    ========================================================= */
 let cmpBefore=null,cmpAfter=null,cmpResults=[],cmpPage=1,cmpDec=0;
+let cmpExtra=[];   // [{file:'before'|'after', col, label}] — extra columns shown in results/export
 
 dropZone('file-before','drop-before',onCompareFile);
 dropZone('file-after','drop-after',onCompareFile);
+document.getElementById('extra-cols-before').addEventListener('change',extraCounts);
+document.getElementById('extra-cols-after').addEventListener('change',extraCounts);
+
+function extraCounts(){
+  document.getElementById('extra-count-before').textContent=checked('extra-cols-before').length+' selected';
+  document.getElementById('extra-count-after').textContent=checked('extra-cols-after').length+' selected';
+}
+
+/* per-group accumulator for one extra column */
+function newExtraAcc(){ return {first:undefined,distinct:new Map(),sum:0,n:0,allNum:true}; }
+function addExtra(acc,v){
+  const t=keyOf(v); if(!t) return;
+  if(acc.first===undefined) acc.first=v;
+  if(!acc.distinct.has(t)) acc.distinct.set(t,v);
+  if(typeof v==='number'||isNumLike(v)){ acc.sum+=toNum(v); acc.n++; } else acc.allNum=false;
+}
+/* mode: 'first' | 'all' | 'avg' (avg falls back to 'all' for non-numeric values) */
+function extraValue(acc,mode){
+  if(!acc||acc.first===undefined) return '';
+  if(mode==='first') return acc.first;
+  if(mode==='avg'&&acc.allNum&&acc.n) return round(acc.sum/acc.n,2);
+  const vals=Array.from(acc.distinct.values());
+  return vals.length===1?vals[0]:vals.map(cellText).join(', ');
+}
+function extraCellHtml(v){
+  return typeof v==='number'?'<td class="num">'+fmt(v,2)+'</td>':'<td>'+esc(v===''?'-':v)+'</td>';
+}
 
 function onCompareFile(e){
   const file=e.target.files[0]; if(!file) return;
@@ -984,7 +1100,7 @@ function onCompareFile(e){
     const isBefore = e.target.id==='file-before';
     if(isBefore) cmpBefore=rows; else cmpAfter=rows;
     const info=document.getElementById(isBefore?'info-before':'info-after');
-    info.innerHTML='<b>✓ '+esc(file.name)+'</b><br><small>'+rows.length.toLocaleString('en-US')+' rows · '+wb.SheetNames[0]+'</small>';
+    info.innerHTML='<b>✓ '+esc(file.name)+'</b><br><small>'+rows.length.toLocaleString('en-US')+' rows · '+esc(wb.SheetNames[0])+'</small>';
     info.classList.add('show');
     document.getElementById(isBefore?'drop-before':'drop-after').classList.add('filled');
     if(cmpBefore&&cmpAfter) setupCompare();
@@ -999,31 +1115,61 @@ function setupCompare(){
   fillSelect('qty-col-before',cb); fillSelect('qty-col-after',ca);
   fillSelect('desc-col-before',cb,'— No description —');
   fillSelect('desc-col-after',ca,'— No description —');
+  buildChecklist('extra-cols-before',cb,[],numericColumnsOf(cmpBefore,cb));
+  buildChecklist('extra-cols-after',ca,[],numericColumnsOf(cmpAfter,ca));
+  extraCounts();
 }
 
-function groupRows(rows,keys,qtyCol,descCol){
+function groupRows(rows,keys,qtyCol,descCol,extraCols){
+  extraCols=extraCols||[];
   const map={};
   rows.forEach(r=>{
-    const key=keys.map(k=>String(r[k]===undefined?'':r[k]).trim()).join('|||');
-    if(!map[key]) map[key]={qty:0,desc:descCol?(r[descCol]||''):''};
+    const key=keys.map(k=>keyOf(r[k])).join('|||');
+    if(!map[key]) map[key]={qty:0,desc:descCol?(r[descCol]||''):'',ex:extraCols.map(newExtraAcc)};
     map[key].qty+=toNum(r[qtyCol]);
     if(!map[key].desc&&descCol) map[key].desc=r[descCol]||'';
+    extraCols.forEach((c,i)=>addExtra(map[key].ex[i],r[c]));
   });
   return map;
 }
 
+function cmpHeader(){
+  document.getElementById('cmp-thead').innerHTML='<th>Code</th><th>Description</th>'+
+    cmpExtra.map(e=>'<th>'+esc(e.label)+'</th>').join('')+
+    '<th class="num">Qty before</th><th class="num">Qty after</th><th class="num">Difference</th><th class="num">Change %</th>';
+}
+
+/* Pair each "before" key column with an "after" key column by name (exact, then
+   ignoring case/spaces); anything left unmatched is paired in selection order.   */
+function alignKeys(gb,ga){
+  const norm=s=>String(s).toLowerCase().replace(/\s/g,'');
+  const left=ga.slice(), out=gb.map(()=>null);
+  gb.forEach((b,i)=>{ const j=left.indexOf(b); if(j!==-1) out[i]=left.splice(j,1)[0]; });
+  gb.forEach((b,i)=>{ if(out[i]) return; const j=left.findIndex(a=>norm(a)===norm(b)); if(j!==-1) out[i]=left.splice(j,1)[0]; });
+  return out.map(a=>a||left.shift());
+}
+
 function processCompare(){
-  const gb=checked('group-cols-before'), ga=checked('group-cols-after');
+  const gb=checked('group-cols-before');
+  let ga=checked('group-cols-after');
   const qb=document.getElementById('qty-col-before').value, qa=document.getElementById('qty-col-after').value;
   const db=document.getElementById('desc-col-before').value, da=document.getElementById('desc-col-after').value;
   if(!gb.length||!ga.length) return alertBox('cmp-alert','Select at least one group-by column in each file','error');
   if(gb.length!==ga.length) return alertBox('cmp-alert','Both files must use the same number of group-by columns','error');
   if(!qb||!qa) return alertBox('cmp-alert','Select the quantity column in each file','error');
+  ga=alignKeys(gb,ga);
+  if(gb.some((b,i)=>b!==ga[i]))
+    alertBox('cmp-alert','Key columns paired as: '+gb.map((b,i)=>'"'+b+'" ↔ "'+ga[i]+'"').join(', '),'warn');
+  else document.getElementById('cmp-alert').classList.remove('show');
 
   document.getElementById('cmp-loading').classList.add('show');
   setTimeout(()=>{
     try{
-      const A=groupRows(cmpBefore,gb,qb,db), B=groupRows(cmpAfter,ga,qa,da);
+      const xb=checked('extra-cols-before'), xa=checked('extra-cols-after');
+      const mode=document.getElementById('extra-mode').value;
+      cmpExtra=xb.map((c,i)=>({file:'before',col:c,idx:i,label:c+' (before)'}))
+        .concat(xa.map((c,i)=>({file:'after',col:c,idx:i,label:c+' (after)'})));
+      const A=groupRows(cmpBefore,gb,qb,db,xb), B=groupRows(cmpAfter,ga,qa,da,xa);
       const keys=new Set([...Object.keys(A),...Object.keys(B)]);
       cmpResults=[];
       keys.forEach(k=>{
@@ -1031,6 +1177,7 @@ function processCompare(){
         cmpResults.push({
           code:k.split('|||').join(' / '),
           desc:(A[k]&&A[k].desc)||(B[k]&&B[k].desc)||'',
+          extra:cmpExtra.map(e=>{ const g=(e.file==='before'?A:B)[k]; return g?extraValue(g.ex[e.idx],mode):''; }),
           before:round(qb2,2), after:round(qa2,2), diff:round(diff,2),
           pct: qb2!==0 ? round(diff/qb2*100,2) : 0
         });
@@ -1044,7 +1191,7 @@ function processCompare(){
       document.getElementById('cmp-inc').textContent=cmpResults.filter(r=>r.diff>0).length.toLocaleString('en-US');
       document.getElementById('cmp-dec').textContent=cmpResults.filter(r=>r.diff<0).length.toLocaleString('en-US');
 
-      cmpPage=1; renderCompare(); drawCmpChart(cmpResults.length-withDiff,
+      cmpPage=1; cmpHeader(); renderCompare(); drawCmpChart(cmpResults.length-withDiff,
         cmpResults.filter(r=>r.diff>0).length, cmpResults.filter(r=>r.diff<0).length);
       document.getElementById('cmp-results').classList.remove('hidden');
       setDot('compare',true);
@@ -1060,7 +1207,7 @@ function cmpFiltered(){
   if(f==='diff') rows=rows.filter(r=>r.diff!==0);
   else if(f==='increased') rows=rows.filter(r=>r.diff>0);
   else if(f==='decreased') rows=rows.filter(r=>r.diff<0);
-  if(q) rows=rows.filter(r=>(r.code+' '+r.desc).toLowerCase().includes(q));
+  if(q) rows=rows.filter(r=>(r.code+' '+cellText(r.desc)+' '+r.extra.map(cellText).join(' ')).toLowerCase().includes(q));
   return rows;
 }
 
@@ -1075,7 +1222,7 @@ function renderCompare(page){
     const cls=r.diff===0?'zero':(r.diff>0?'pos':'neg');
     const tr=document.createElement('tr');
     if(r.diff!==0) tr.className='row-diff';
-    tr.innerHTML='<td>'+esc(r.code)+'</td><td>'+esc(r.desc||'-')+'</td>'+
+    tr.innerHTML='<td>'+esc(r.code)+'</td><td>'+esc(r.desc||'-')+'</td>'+r.extra.map(extraCellHtml).join('')+
       '<td class="num">'+fmt(r.before,cmpDec)+'</td><td class="num">'+fmt(r.after,cmpDec)+'</td>'+
       '<td class="num '+cls+'">'+(r.diff>0?'+':'')+fmt(r.diff,cmpDec)+'</td>'+
       '<td class="num '+cls+'">'+(r.diff===0?'0':(r.diff>0?'+':'')+r.pct+'%')+'</td>';
@@ -1099,24 +1246,27 @@ function drawCmpChart(same,inc,dec){
 
 async function exportCompare(){
   if(!cmpResults.length) return alertBox('cmp-alert','Nothing to export yet','error');
-  const rows=cmpFiltered().map(r=>[r.code,r.desc||'-',r.before,r.after,r.diff,r.pct/100]);
+  // layout: Code, Description, [extra columns…], Qty before, Qty after, Difference, Change %
+  const E=cmpExtra.length, QB=2+E, QA=QB+1, DF=QB+2, PC=QB+3;
+  const rows=cmpFiltered().map(r=>[r.code,r.desc||'-'].concat(r.extra).concat([r.before,r.after,r.diff,r.pct/100]));
   const wb=new ExcelJS.Workbook(); wb.creator='Inventory Suite';
-  const headers=['Code','Description','Qty before','Qty after','Difference','Change %'];
+  const headers=['Code','Description'].concat(cmpExtra.map(e=>e.label)).concat(['Qty before','Qty after','Difference','Change %']);
+  const sum=i=>rows.reduce((a,r)=>a+r[i],0);
   const ws=addStyledSheet(wb,'Comparison',headers,rows,{
-    numericCols:[2,3,4,5], numFmt:cmpDec===0?'#,##0':'#,##0.'+'0'.repeat(cmpDec), zebra:true,
+    numericCols:[QB,QA,DF,PC], numFmt:cmpDec===0?'#,##0':'#,##0.'+'0'.repeat(cmpDec), zebra:true,
     cellStyle:(ri,ci)=>{
-      if(ci!==4&&ci!==5) return null;
-      const d=rows[ri][4];
+      if(ci!==DF&&ci!==PC) return null;
+      const d=rows[ri][DF];
       return d>0?'green':(d<0?'red':null);
     },
-    totalRow:['TOTAL','',rows.reduce((a,r)=>a+r[2],0),rows.reduce((a,r)=>a+r[3],0),rows.reduce((a,r)=>a+r[4],0),'']
+    totalRow:['TOTAL',''].concat(cmpExtra.map(()=>'')).concat([sum(QB),sum(QA),sum(DF),''])
   });
-  ws.getColumn(6).numFmt='0.00%';
+  ws.getColumn(PC+1).numFmt='0.00%';
   await saveWorkbook(wb,'inventory_comparison.xlsx');
 }
 
 function resetCompare(){
-  cmpBefore=cmpAfter=null; cmpResults=[];
+  cmpBefore=cmpAfter=null; cmpResults=[]; cmpExtra=[];
   ['file-before','file-after'].forEach(id=>document.getElementById(id).value='');
   ['info-before','info-after'].forEach(id=>document.getElementById(id).classList.remove('show'));
   ['drop-before','drop-after'].forEach(id=>document.getElementById(id).classList.remove('filled'));
@@ -1176,7 +1326,7 @@ function processAgg(){
     try{
       const map=new Map();
       aggRows.forEach(r=>{
-        const vals=aggG.map(c=>String(r[c]===undefined?'':r[c]).trim());
+        const vals=aggG.map(c=>keyOf(r[c]));
         const key=vals.join('|||');
         let e=map.get(key);
         if(!e){ e={vals:vals,sums:aggQ.map(()=>0),count:0}; map.set(key,e); }
@@ -1373,7 +1523,7 @@ function aggregateSource(){
 
   const map=new Map();
   dsRows.forEach(r=>{
-    const vals=dsG.map(c=>String(r[c]===undefined?'':r[c]).trim());
+    const vals=dsG.map(c=>keyOf(r[c]));
     const key=vals.join('|||');
     let e=map.get(key);
     if(!e){ e={vals:vals,sums:dsQ.map(()=>0),count:0,used:false}; map.set(key,e); }
@@ -1405,6 +1555,10 @@ function aggregateSource(){
 
   document.getElementById('dst-src-summary').classList.remove('hidden');
   document.getElementById('dst-tgt-card').classList.remove('hidden');
+  // key columns may have changed — rebuild the target key mapping and drop stale results
+  dstOut=[]; dstUnused=[];
+  document.getElementById('dst-unused').classList.remove('show');
+  if(dtWb&&dtSheet) loadDstTgtSheet(dtSheet);
   document.getElementById('dst-tgt-card').scrollIntoView({behavior:'smooth',block:'start'});
 }
 
@@ -1449,7 +1603,7 @@ function loadDstTgtSheet(name){
 function runDistribute(){
   if(!dsMap) return alertBox('dst-alert','Aggregate the source file first','error');
   if(!dtRows||!dtRows.length) return alertBox('dst-alert','Upload the target file first','error');
-  const keyCols=dsG.map((_,i)=>document.getElementById('dst-key-'+i).value);
+  const keyCols=dsG.map((_,i)=>{ const s=document.getElementById('dst-key-'+i); return s?s.value:''; });
   if(keyCols.some(c=>!c)) return alertBox('dst-alert','Pick the matching column for every key','error');
 
   document.getElementById('dst-loading').classList.add('show');
@@ -1458,7 +1612,7 @@ function runDistribute(){
       dsMap.forEach(v=>v.used=false);
       const seen=new Set();
       dstOut=dtRows.map((row,idx)=>{
-        const key=keyCols.map(c=>String(row[c]===undefined?'':row[c]).trim()).join('|||');
+        const key=keyCols.map(c=>keyOf(row[c])).join('|||');
         const blank=key.split('|||').every(v=>v==='');
         const src=blank?null:dsMap.get(key);
         let status,qty;
@@ -1507,7 +1661,7 @@ function dstFiltered(){
   const f=document.getElementById('dst-filter').value;
   let rows=dstOut;
   if(f!=='all') rows=rows.filter(r=>r.status===f);
-  if(q) rows=rows.filter(r=>dtCols.map(c=>r.row[c]).join(' ').toLowerCase().includes(q));
+  if(q) rows=rows.filter(r=>dtCols.map(c=>cellText(r.row[c])).join(' ').toLowerCase().includes(q));
   return rows;
 }
 
@@ -1598,14 +1752,24 @@ document.getElementById('mrg-files').addEventListener('change',onMergeFiles);
 function onMergeFiles(e){
   const files=Array.from(e.target.files||[]);
   if(!files.length) return;
+  // files finish reading in any order — collect them by index so the list keeps the selection order
+  const slots=new Array(files.length), failed=[];
   let pending=files.length;
-  files.forEach(file=>{
+  const finish=(i,entry)=>{
+    if(slots[i]!==undefined) return;          // already settled
+    slots[i]=entry;
+    if(!entry) failed.push(files[i].name);
+    if(--pending>0) return;
+    slots.forEach(s=>{ if(s) mrgFiles.push(s); });
+    if(mrgFiles.length) afterMergeLoad();
+    if(failed.length) alertBox('mrg-alert','⚠️ Could not read '+failed.length+' file(s): '+failed.join(', '),'warn');
+  };
+  files.forEach((file,i)=>{
     readWorkbook(file,wb=>{
       const sheet=wb.SheetNames[0];
       const rows=sheetRows(wb,sheet);
-      mrgFiles.push({name:file.name,sheet:sheet,sheetNames:wb.SheetNames,wb:wb,rows:rows,cols:columnsOf(rows)});
-      if(--pending===0) afterMergeLoad();
-    },'mrg-alert');
+      finish(i,{name:file.name,sheet:sheet,sheetNames:wb.SheetNames,wb:wb,rows:rows,cols:columnsOf(rows)});
+    },'mrg-alert',()=>finish(i,null));
   });
   e.target.value='';
 }
@@ -1704,7 +1868,7 @@ function mergeFiltered(){
   const f=document.getElementById('mrg-filter').value;
   let rows=mrgRows;
   if(f) rows=rows.filter(r=>r.src===f);
-  if(q) rows=rows.filter(r=>mrgCols.map(c=>r.row[c]).join(' ').toLowerCase().includes(q));
+  if(q) rows=rows.filter(r=>mrgCols.map(c=>cellText(r.row[c])).join(' ').toLowerCase().includes(q));
   return rows;
 }
 
